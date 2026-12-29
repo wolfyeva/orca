@@ -1,30 +1,31 @@
-name: Validate canonical CSV filtering
+name: Validate CSV canonical equivalence
 on:
   push:
     branches: ['checks/csv-canonical']
 permissions:
   contents: read
 env:
-  ORCA_BACKGROUND_LAUNCH: "1"
+  ORCA_BACKGROUND_LAUNCH: '1'
+  ORCA_CODE_QUALITY_BASE: '427756ae3048cd3098cf5ab5f86d83d0997c9c73'
 jobs:
-  reproduce:
+  preflight:
     runs-on: ubuntu-24.04
-    timeout-minutes: 6
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: 427756ae3048cd3098cf5ab5f86d83d0997c9c73
           persist-credentials: false
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@v6
         with:
           node-version: '24'
           package-manager-cache: false
-      - name: Verify distinct rows are missed on main
-        shell: bash
+      - name: Replay the regression against the unmodified and patched CSV filter
         run: |
+          set -eu
           git rev-parse HEAD
           node --version
-          timeout 30s node --input-type=module <<'JS'
+          cat > .csv-regression.mjs <<'JS'
           import { registerHooks } from 'node:module'
           import { pathToFileURL } from 'node:url'
           import assert from 'node:assert/strict'
@@ -43,13 +44,145 @@ jobs:
             }
           })
           const { csvInspectionRows } = await import('./src/renderer/src/components/editor/csv/editing/csv-inspection.ts')
-          const rows = [['name'],['Café'],['Cafe\u0301'],['Cafe'],['Tea']]
+          const rows = [['name'],['Café'],['Cafe\u0301'],['Cafe'],['Tea'],['İstanbul'],['Cafe\u0301 menu'],['oﬃce'],['Seoul', '한'],['Seoul', '\u1112\u1161\u11ab']]
           const original = structuredClone(rows)
-          for (const [query, expected] of [['Café',[1]], ['Cafe\u0301',[2]], ['Tea',[4]]]) {
+          const cases = [['Café',[1,2,6]],['CAFE\u0301',[1,2,6]],['Cafe',[3]], ['É ME',[6]],['Tea',[4]],['istanbul',[5]],['office',[]],['한',[8,9]],['name',[]],['',null]]
+          const bad = []
+          for (const [query, expected] of cases) {
             const actual = csvInspectionRows(rows,query,null)
-            console.log('Query:',query, 'code points:',[...query].map(c=>c.codePointAt(0).toString(16)), 'matching row indices:', actual)
-            assert.deepEqual(actual, expected)
+            console.log('CSV query',JSON.stringify(query), JSON.stringify(actual))
+            if (JSON.stringify(actual) !== JSON.stringify(expected)) bad.push(query)
           }
           assert.deepEqual(rows, original)
+          if (process.env.STAGE==='before') {
+            assert(bad.includes('Café') && bad.includes('CAFE\u0301') && bad.includes('한'))
+            console.log('CSV failing cases verified on upstream:', JSON.stringify(bad))
+          } else {
+            assert.deepEqual(bad,[])
+            console.log('CSV checks passed:',cases.length)
+          }
           JS
-          git diff --exit-code
+          STAGE=before timeout 30s node .csv-regression.mjs
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('src/renderer/src/components/editor/csv/editing/csv-inspection.ts')
+          s = p.read_text()
+          assert s.count('export function csvInspectionRows(') == 1
+          assert s.count('foldSearchText(filter)') == s.count('foldSearchText(cell)') == 1
+          p.write_text(s.replace('export function csvInspectionRows(', """function foldCsvFilterText(text: string): string {
+            return foldSearchText(text.normalize('NFC'))
+          }
+
+          export function csvInspectionRows(""").replace('foldSearchText(filter)','foldCsvFilterText(filter)').replace('foldSearchText(cell)','foldCsvFilterText(cell)'))
+          PY
+          git diff --check
+          git hash-object src/renderer/src/components/editor/csv/editing/csv-inspection.ts
+          git diff -- src/renderer/src/components/editor/csv/editing/csv-inspection.ts
+          STAGE=after timeout 30s node .csv-regression.mjs
+          rm .csv-regression.mjs
+          git restore --source=HEAD -- src/renderer/src/components/editor/csv/editing/csv-inspection.ts
+      - uses: ./.github/actions/install-node-dependencies
+        with:
+          cache-pnpm-store: 'false'
+          cache-pnpm-verification: 'false'
+          persist-native-cache: 'false'
+          native-runtime: none
+      - name: Check the affected tests and validate the candidate diff
+        run: |
+          set -eu
+          pnpm test:targets src/renderer/src/components/editor/csv/editing/csv-inspection.ts
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('src/renderer/src/components/editor/csv/editing/csv-inspection.ts')
+          s = p.read_text()
+          assert s.count('export function csvInspectionRows(') == 1
+          assert s.count('foldSearchText(filter)') == s.count('foldSearchText(cell)') == 1
+          p.write_text(s.replace('export function csvInspectionRows(', """function foldCsvFilterText(text: string): string {
+            return foldSearchText(text.normalize('NFC'))
+          }
+
+          export function csvInspectionRows(""").replace('foldSearchText(filter)','foldCsvFilterText(filter)').replace('foldSearchText(cell)','foldCsvFilterText(cell)'))
+          PY
+          git diff --check
+          git hash-object src/renderer/src/components/editor/csv/editing/csv-inspection.ts
+          git diff -- src/renderer/src/components/editor/csv/editing/csv-inspection.ts
+          git add -- src/renderer/src/components/editor/csv/editing/csv-inspection.ts
+          pnpm check:changed --base=427756ae3048cd3098cf5ab5f86d83d0997c9c73 --maxWorkers=2
+          git hash-object src/renderer/src/components/editor/csv/editing/csv-inspection.ts
+  evidence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 427756ae3048cd3098cf5ab5f86d83d0997c9c73
+          persist-credentials: false
+      - uses: ./.github/actions/install-node-dependencies
+        with:
+          cache-pnpm-store: 'false'
+          cache-pnpm-verification: 'false'
+          persist-native-cache: 'false'
+          native-runtime: none
+      - name: Capture the actual CSV viewer with the same filter before and after
+        run: |
+          set -eu
+          export ORCA_FIXTURES_BROWSER="$(command -v google-chrome)"
+          "$ORCA_FIXTURES_BROWSER" --version
+          path=src/renderer/src/components/editor/csv/Fold.fixture.tsx
+          cat > "$path" <<'TSX'
+          import CsvViewer from './CsvViewer'
+          import { defineFixture } from '@/component-fixtures/component-fixture'
+          export const Matching = defineFixture({
+            width: 810,
+            render: () => <div style={{height:240}}><CsvViewer filePath="/example/labels.csv" content={'Encoding,Label\nPrecomposed,Caf\u00e9\nDecomposed,Cafe\u0301\nPlain,Cafe'} onContentChange={()=>{}} /></div>,
+            interact: async frame => {
+              const input = frame.querySelector('input[aria-label="Filter rows"]')
+              if(!input) throw Error('Missing filter: '+frame.innerText)
+              Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value')!.set!.call(input,'Caf\u00e9')
+              input.dispatchEvent(new Event('input',{bubbles:true}))
+              await new Promise(resolve=>setTimeout(resolve,800))
+              const text = frame.innerText
+              if (!text.includes('Precomposed') || text.includes('Plain') || text.includes('Decomposed') !== false) throw Error('Unexpected filtered rows: '+text)
+            }
+          })
+          TSX
+          capture() {
+            dest="$HOME/.cache/csv-proof/$1"
+            mkdir -p "$dest"
+            timeout 180s pnpm fixtures:shot editor/csv/Fold:Matching --theme light --once --out "$dest"
+            image="$(find "$dest" -type f -name '*.png' -print -quit)"
+            test -s "$image"
+            cp "$image" "$HOME/.cache/csv-proof/$1.png"
+          }
+          capture before
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('src/renderer/src/components/editor/csv/editing/csv-inspection.ts')
+          s = p.read_text()
+          assert s.count('export function csvInspectionRows(') == 1
+          assert s.count('foldSearchText(filter)') == s.count('foldSearchText(cell)') == 1
+          p.write_text(s.replace('export function csvInspectionRows(', """function foldCsvFilterText(text: string): string {
+            return foldSearchText(text.normalize('NFC'))
+          }
+
+          export function csvInspectionRows(""").replace('foldSearchText(filter)','foldCsvFilterText(filter)').replace('foldSearchText(cell)','foldCsvFilterText(cell)'))
+          PY
+          git diff --check
+          git hash-object src/renderer/src/components/editor/csv/editing/csv-inspection.ts
+          git diff -- src/renderer/src/components/editor/csv/editing/csv-inspection.ts
+          sed -i 's/!== false/!== true/' "$path"
+          capture after
+          rm "$path"
+          ! cmp -s "$HOME/.cache/csv-proof/before.png" "$HOME/.cache/csv-proof/after.png"
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          path: ~/.cache/csv-proof/before.png
+          archive: false
+          if-no-files-found: error
+          retention-days: 90
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          path: ~/.cache/csv-proof/after.png
+          archive: false
+          if-no-files-found: error
+          retention-days: 90
