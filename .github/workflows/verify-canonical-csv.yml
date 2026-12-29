@@ -1,0 +1,55 @@
+name: Validate canonical CSV filtering
+on:
+  push:
+    branches: ['checks/csv-canonical']
+permissions:
+  contents: read
+env:
+  ORCA_BACKGROUND_LAUNCH: "1"
+jobs:
+  reproduce:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 427756ae3048cd3098cf5ab5f86d83d0997c9c73
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Verify distinct rows are missed on main
+        shell: bash
+        run: |
+          git rev-parse HEAD
+          node --version
+          timeout 30s node --input-type=module <<'JS'
+          import { registerHooks } from 'node:module'
+          import { pathToFileURL } from 'node:url'
+          import assert from 'node:assert/strict'
+          registerHooks({
+            resolve(name, context, next) {
+              const paths = {
+                '#shared/locale-lowercase-index': 'src/shared/locale-lowercase-index.ts',
+                '../grid/csv-cell-selection': 'src/renderer/src/components/editor/csv/grid/csv-cell-selection.ts'
+              }
+              if (Object.hasOwn(paths, name)) return {url: pathToFileURL(paths[name]).href, shortCircuit: true}
+              if (name === '@/i18n/ui-intl-formatters') return {
+                url: 'data:text/javascript,export function uiCollator(){throw Error("unexpected sort")}',
+                shortCircuit: true
+              }
+              return next(name, context)
+            }
+          })
+          const { csvInspectionRows } = await import('./src/renderer/src/components/editor/csv/editing/csv-inspection.ts')
+          const rows = [['name'],['Café'],['Cafe\u0301'],['Cafe'],['Tea']]
+          const original = structuredClone(rows)
+          for (const [query, expected] of [['Café',[1]], ['Cafe\u0301',[2]], ['Tea',[4]]]) {
+            const actual = csvInspectionRows(rows,query,null)
+            console.log('Query:',query, 'code points:',[...query].map(c=>c.codePointAt(0).toString(16)), 'matching row indices:', actual)
+            assert.deepEqual(actual, expected)
+          }
+          assert.deepEqual(rows, original)
+          JS
+          git diff --exit-code
